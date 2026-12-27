@@ -1,0 +1,390 @@
+esphome:
+  name: p1s-heater
+  friendly_name: "P1S Chamber Heater"
+
+  on_boot:
+    priority: -100
+    then:
+      - output.set_level:
+          id: ssr_pwm
+          level: 0%
+      - output.turn_on: fan_output
+      - output.turn_off: ssr_led
+      - lambda: |-
+          id(system_armed) = false;
+          id(chamber_demand) = false;
+          id(fan_manual) = false;
+          id(fan_override) = false;
+          id(fan_state) = true;
+          id(startup_complete) = false;
+      - climate.control:
+          id: radiator_pid
+          mode: "OFF"
+      - delay: 30s
+      - lambda: |-
+          id(startup_complete) = true;
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: esp-idf
+
+logger:
+api:
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "P1S-Heater-Fallback"
+    password: ••••••••
+
+captive_portal:
+
+globals:
+  - id: system_armed
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: chamber_demand
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: fan_manual
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: fan_override
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: fan_state
+    type: bool
+    restore_value: no
+    initial_value: "true"
+  - id: startup_complete
+    type: bool
+    restore_value: no
+    initial_value: "false"
+
+sensor:
+  - platform: adc
+    id: adc_radiator
+    pin: GPIO0
+    attenuation: 12db
+    samples: 32
+    update_interval: 250ms
+
+  - platform: resistance
+    id: resistance_radiator
+    sensor: adc_radiator
+    configuration: DOWNSTREAM
+    resistor: 91kOhm
+    reference_voltage: 3.3V
+
+  - platform: ntc
+    id: radiator_temp
+    sensor: resistance_radiator
+    calibration:
+      b_constant: 3950
+      reference_temperature: 25°C
+      reference_resistance: 100kOhm
+    filters:
+      - median:
+          window_size: 5
+          send_every: 1
+          send_first_at: 1
+    name: "Температура радиатора"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+
+  - platform: adc
+    id: adc_chamber
+    pin: GPIO1
+    attenuation: 12db
+    samples: 32
+    update_interval: 250ms
+
+  - platform: resistance
+    id: resistance_chamber
+    sensor: adc_chamber
+    configuration: DOWNSTREAM
+    resistor: 91kOhm
+    reference_voltage: 3.3V
+
+  - platform: ntc
+    id: chamber_temp
+    sensor: resistance_chamber
+    calibration:
+      b_constant: 3950
+      reference_temperature: 25°C
+      reference_resistance: 100kOhm
+    filters:
+      - median:
+          window_size: 5
+          send_every: 1
+          send_first_at: 1
+    name: "Температура камеры"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+
+output:
+  - platform: slow_pwm
+    id: ssr_pwm
+    pin: GPIO3
+    period: 2s
+    restart_cycle_on_state_change: false
+
+  - platform: gpio
+    id: fan_output
+    pin: GPIO5
+
+  # Индикатор SSR — горит, когда SSR работает
+  - platform: gpio
+    id: ssr_led
+    pin:
+      number: GPIO6
+      inverted: false
+
+climate:
+  - platform: pid
+    id: radiator_pid
+    name: "PID радиатора"
+    sensor: radiator_temp
+    default_target_temperature: 80°C
+    heat_output: ssr_pwm
+
+    visual:
+      min_temperature: 60°C
+      max_temperature: 95°C
+      temperature_step: 1°C
+
+    control_parameters:
+      kp: 0.031
+      ki: 0.0034
+      kd: 0.0
+      min_integral: 0.0
+      max_integral: 0.5
+      output_averaging_samples: 8
+      derivative_averaging_samples: 5
+
+    deadband_parameters:
+      threshold_high: 0.5°C
+      threshold_low: -0.5°C
+      kp_multiplier: 0.05
+      ki_multiplier: 0.05
+      kd_multiplier: 0.0
+
+number:
+  - platform: template
+    id: chamber_target
+    name: "Заданная температура камеры"
+    min_value: 20
+    max_value: 55
+    step: 1
+    unit_of_measurement: "°C"
+    mode: slider
+    optimistic: true
+    restore_value: true
+    initial_value: 40
+
+  - platform: template
+    name: "Интенсивность нагрева"
+    id: pid_kp
+    mode: box
+    entity_category: config
+    restore_value: true
+    initial_value: 0.031
+    min_value: 0
+    max_value: 2
+    step: 0.001
+    set_action:
+      - lambda: |-
+          id(radiator_pid).set_kp(x);
+
+  - platform: template
+    name: "Компенсация инерции"
+    id: pid_ki
+    mode: box
+    entity_category: config
+    restore_value: true
+    initial_value: 0.0034
+    min_value: 0
+    max_value: 0.05
+    step: 0.0001
+    set_action:
+      - lambda: |-
+          id(radiator_pid).set_ki(x);
+
+  - platform: template
+    name: "Противодействие перелёту"
+    id: pid_kd
+    mode: box
+    entity_category: config
+    restore_value: true
+    initial_value: 0.0
+    min_value: 0
+    max_value: 50
+    step: 0.001
+    set_action:
+      - lambda: |-
+          id(radiator_pid).set_kd(x);
+
+  - platform: template
+    name: "Предел накопления"
+    id: pid_max_integral
+    mode: box
+    entity_category: config
+    restore_value: true
+    initial_value: 0.5
+    min_value: 0
+    max_value: 2
+    step: 0.1
+    set_action:
+      - lambda: |-
+          id(radiator_pid).set_max_integral(x);
+
+switch:
+  - platform: template
+    id: heater_enable
+    name: "Нагрев камеры"
+    lambda: |-
+      return id(system_armed);
+
+    turn_on_action:
+      - lambda: |-
+          id(system_armed) = true;
+          id(fan_override) = false;
+          id(fan_manual) = false;
+          id(fan_state) = true;
+      - output.turn_on: fan_output
+
+    turn_off_action:
+      - lambda: |-
+          id(system_armed) = false;
+          id(chamber_demand) = false;
+      - climate.control:
+          id: radiator_pid
+          mode: "OFF"
+
+  - platform: template
+    id: fan_manual_switch
+    name: "Вентилятор вручную"
+    lambda: |-
+      return id(fan_manual);
+
+    turn_on_action:
+      - lambda: |-
+          id(fan_override) = true;
+          id(fan_manual) = true;
+          id(fan_state) = true;
+      - output.turn_on: fan_output
+
+    turn_off_action:
+      - if:
+          condition:
+            lambda: |-
+              return !id(system_armed);
+          then:
+            - lambda: |-
+                id(fan_override) = true;
+                id(fan_manual) = false;
+                id(fan_state) = false;
+            - output.turn_off: fan_output
+
+button:
+  - platform: template
+    name: "PID Climate Autotune"
+    id: pid_autotune
+    on_press:
+      - climate.pid.autotune: radiator_pid
+
+binary_sensor:
+  # SSR активен (нагрев идёт) — индикатор горит
+  - platform: template
+    name: "SSR активен"
+    id: ssr_active
+    lambda: |-
+      return id(radiator_pid).mode == climate::CLIMATE_MODE_HEAT &&
+             id(radiator_pid).action == climate::CLIMATE_ACTION_HEATING;
+
+text_sensor:
+  - platform: template
+    name: "Состояние нагревателя"
+    update_interval: 2s
+    lambda: |-
+      if (!id(startup_complete))
+        return {"Ожидание запуска"};
+      if (!id(system_armed))
+        return {"Выключен"};
+      if (id(chamber_demand))
+        return {"Регулирование PID"};
+      return {"Температура камеры достигнута"};
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          if (!id(startup_complete))
+            return;
+
+          bool chamber_ok =
+            id(chamber_temp).has_state() &&
+            std::isfinite(id(chamber_temp).state);
+
+          // Гистерезис камеры 1°C
+          if (id(system_armed) && chamber_ok) {
+            if (id(chamber_temp).state <= id(chamber_target).state - 1.0f) {
+              id(chamber_demand) = true;
+            }
+            if (id(chamber_temp).state >= id(chamber_target).state) {
+              id(chamber_demand) = false;
+            }
+          } else {
+            id(chamber_demand) = false;
+          }
+
+          // Управление режимом PID
+          if (id(system_armed) && id(chamber_demand)) {
+            auto call = id(radiator_pid).make_call();
+            call.set_mode("HEAT");
+            call.perform();
+          } else {
+            auto call = id(radiator_pid).make_call();
+            call.set_mode("OFF");
+            call.perform();
+          }
+
+          // Индикатор SSR: ГОРИТ, когда SSR работает
+          bool ssr_on =
+            id(radiator_pid).mode == climate::CLIMATE_MODE_HEAT &&
+            id(radiator_pid).action == climate::CLIMATE_ACTION_HEATING;
+          if (ssr_on)
+            id(ssr_led).turn_on();
+          else
+            id(ssr_led).turn_off();
+
+          // Вентилятор
+          bool rad_ok =
+            id(radiator_temp).has_state() &&
+            std::isfinite(id(radiator_temp).state);
+
+          if (id(system_armed)) {
+            id(fan_state) = true;
+            id(fan_output).turn_on();
+          } else if (id(fan_override)) {
+            id(fan_state) = id(fan_manual);
+            if (id(fan_manual))
+              id(fan_output).turn_on();
+            else
+              id(fan_output).turn_off();
+          } else {
+            bool auto_fan = rad_ok && id(radiator_temp).state > 40.0f;
+            id(fan_state) = auto_fan;
+            if (auto_fan)
+              id(fan_output).turn_on();
+            else
+              id(fan_output).turn_off();
+          }
